@@ -1,3 +1,10 @@
+// Nonogram solver v3 — portfolio entry (Luca lane, make.fun
+// nonogram-solver-01-run-20261202). Components, all written in-lane:
+//   (1) exact line-DP + probing engine (v2),
+//   (2) belief propagation over exact weighted line-counting factors,
+//   (3) BP-guided decimation with exact-check stalls and a repair loop.
+// Deterministic: fixed orders and iteration counts, work budgets only,
+// no clock, no RNG anywhere in the decision path.
 // Nonogram solver v2 — probe-driven engine for dense Bernoulli puzzles.
 // Design (from v2 diagnosis): at density ~0.5, exact line solving alone forces
 // ~nothing at the root and no line has few placements, so the primary inference
@@ -110,7 +117,7 @@ const NO = { ok: false, fF: 0n, fE: 0n };
 class BudgetHit extends Error {}
 class ProbeAbort extends Error {}
 
-export class Solver {
+class Solver {
   constructor(rowClues, colClues, opts = {}) {
     this.rows = rowClues; this.cols = colClues;
     this.R = rowClues.length; this.C = colClues.length;
@@ -564,7 +571,7 @@ export class Solver {
   }
 }
 
-export function solvePuzzle(rowClues, colClues, opts = {}) {
+function solvePuzzle(rowClues, colClues, opts = {}) {
   const s = new Solver(rowClues, colClues, opts);
   const r = s.solve();
   return {
@@ -649,7 +656,7 @@ function* enumOrderedGen(clue, filledIn, emptyIn, L) {
 }
 
 // Independent clue re-check (same contract as the harness verifier).
-export function verifyGrid(grid, R, C, rowClues, colClues) {
+function verifyGrid(grid, R, C, rowClues, colClues) {
   const runs = (arr) => {
     const out = []; let n = 0;
     for (const v of arr) { if (v === 1) n++; else if (n) { out.push(n); n = 0; } }
@@ -668,12 +675,365 @@ export function verifyGrid(grid, R, C, rowClues, colClues) {
   return true;
 }
 
-// ---- entry adapter (kit I/O + per-instance work budgets) ----
+// Belief propagation over exact line factors (Luca lane, v3, written fresh).
+// Each line (row/column) is a factor; the counting DP of decimate.mjs is
+// extended with per-cell prior odds: a placement's weight is the product of
+// the prior odds of its filled cells (the all-empty weight factor is common
+// to every placement and cancels). Messages iterate row pass / column pass
+// with geometric damping. Fixed cells enter as hard constraints in the DP.
+// Deterministic: fixed iteration counts and orders, no clock, no RNG.
+
+// Weighted per-line marginals. prior = Float64Array(L) of P(filled) for
+// unknown cells (clamped by caller); filled/empty = hard constraints.
+// Returns Float64Array(L) of posterior P(filled), or null on contradiction.
+const SC_PF = new Int32Array(80), SC_PE = new Int32Array(80);
+const SC_LO = new Float64Array(80);
+const SC_CF = new Float64Array(3100), SC_CB = new Float64Array(3100);
+const SC_FILL = new Float64Array(80), SC_WS = new Float64Array(80);
+function linePosteriors(clue, filled, empty, prior, L) {
+  const nb = clue.length;
+  const W = L + 1;
+  const pf = SC_PF, pe = SC_PE;
+  for (let j = 0; j < L; j++) { pf[j + 1] = pf[j] + filled[j]; pe[j + 1] = pe[j] + empty[j]; }
+  // prefix log-odds
+  const LO = SC_LO;
+  for (let j = 0; j < L; j++) {
+    const q = prior[j];
+    LO[j + 1] = LO[j] + Math.log(q / (1 - q));
+  }
+  const spanW = (s, len) => Math.exp(LO[s + len] - LO[s]);
+  const cntF = SC_CF, cntB = SC_CB;
+  for (let i = 0; i <= L; i++) cntF[i] = pf[i] === 0 ? 1 : 0;
+  for (let b = 1; b <= nb; b++) {
+    const len = clue[b - 1], base = b * W, prev = (b - 1) * W;
+    for (let i = 0; i <= L; i++) {
+      let v = 0;
+      if (i > 0 && !filled[i - 1]) v += cntF[base + i - 1];
+      const s = i - len;
+      if (s >= 0 && pe[s + len] - pe[s] === 0) {
+        const w = spanW(s, len);
+        if (b === 1) v += cntF[s] * w;
+        else if (s > 0 && !filled[s - 1]) v += cntF[prev + s - 1] * w;
+      }
+      cntF[base + i] = v;
+    }
+  }
+  const total = cntF[nb * W + L];
+  if (!(total > 0) || !Number.isFinite(total)) return null;
+  const last = nb * W;
+  for (let i = 0; i <= L; i++) cntB[last + i] = (pf[L] - pf[i]) === 0 ? 1 : 0;
+  for (let b = nb - 1; b >= 0; b--) {
+    const len = clue[b], base = b * W, next = (b + 1) * W;
+    for (let i = L; i >= 0; i--) {
+      let v = 0;
+      if (i < L && !filled[i]) v += cntB[base + i + 1];
+      if (i + len <= L && pe[i + len] - pe[i] === 0) {
+        const w = spanW(i, len);
+        if (b === nb - 1) v += cntB[next + i + len] * w;
+        else if (i + len < L && !filled[i + len]) v += cntB[next + i + len + 1] * w;
+      }
+      cntB[base + i] = v;
+    }
+  }
+  const fill = SC_FILL.fill(0, 0, L);
+  const ws = SC_WS;
+  for (let b = 0; b < nb; b++) {
+    const len = clue[b], sMax = L - len;
+    ws.fill(0);
+    for (let s = 0; s <= sMax; s++) {
+      if (pe[s + len] - pe[s] !== 0) continue;
+      let left;
+      if (b === 0) left = cntF[s];
+      else left = s > 0 && !filled[s - 1] ? cntF[b * W + s - 1] : 0;
+      if (left === 0) continue;
+      let right;
+      if (b === nb - 1) right = cntB[(b + 1) * W + s + len];
+      else right = s + len < L && !filled[s + len] ? cntB[(b + 1) * W + s + len + 1] : 0;
+      ws[s] = left * right * spanW(s, len);
+    }
+    let acc = 0;
+    for (let s = 0; s <= sMax; s++) { const w = ws[s]; ws[s] = acc; acc += w; }
+    ws[sMax + 1] = acc;
+    for (let j = 0; j < L; j++) {
+      const lo = Math.max(0, j - len + 1), hi = Math.min(j, sMax);
+      if (hi >= lo) fill[j] += ws[hi + 1] - ws[lo];
+    }
+  }
+  for (let j = 0; j < L; j++) fill[j] /= total;
+  return fill;
+}
+
+const clampP = (p) => Math.min(0.999, Math.max(0.001, p));
+const odds = (p) => p / (1 - p);
+const fromOdds = (o) => o / (1 + o);
+
+// Run BP on a solver state (already propagated). Returns Float64Array(R*C)
+// of beliefs for unknown cells (fixed cells get 0/1), or null if a line
+// contradicts. iters/damping are fixed -> deterministic.
+function runBP(solver, st, rowClues, colClues, opts = {}) {
+  const r = runBP2(solver, st, rowClues, colClues, opts);
+  return r ? r.belief : null;
+}
+function runBP2(solver, st, rowClues, colClues, opts = {}) {
+  const iters = opts.iters ?? 30;
+  const lambda = opts.damping ?? 0.5;
+  const { R, C } = solver;
+  // hard constraints from state
+  const rf = [], re = [], cf = [], ce = [], fixed = new Int8Array(R * C);
+  for (let r = 0; r < R; r++) { rf.push(new Uint8Array(C)); re.push(new Uint8Array(C)); }
+  for (let c = 0; c < C; c++) { cf.push(new Uint8Array(R)); ce.push(new Uint8Array(R)); }
+  for (let r = 0; r < R; r++) for (let c = 0; c < C; c++) {
+    const v = solver.cellAt(st, r, c);
+    fixed[r * C + c] = v;
+    if (v === 1) { rf[r][c] = 1; cf[c][r] = 1; }
+    else if (v === 2) { re[r][c] = 1; ce[c][r] = 1; }
+  }
+  // messages: mR (row factor -> cell), mC (column factor -> cell), as probs
+  const mR = opts.mR ?? new Float64Array(R * C).fill(0.5);
+  const mC = opts.mC ?? new Float64Array(R * C).fill(0.5);
+  const prior = new Float64Array(Math.max(R, C));
+  let belief = new Float64Array(R * C);
+  for (let it = 0; it < iters; it++) {
+    // row pass: prior for cell = mC; posterior -> new mR (divide out prior)
+    for (let r = 0; r < R; r++) {
+      for (let c = 0; c < C; c++) prior[c] = fixed[r * C + c] === 1 ? 0.999 : fixed[r * C + c] === 2 ? 0.001 : clampP(mC[r * C + c]);
+      const post = linePosteriors(rowClues[r], rf[r], re[r], prior, C);
+      if (!post) return null;
+      for (let c = 0; c < C; c++) {
+        if (fixed[r * C + c] !== 0) continue;
+        const o = odds(clampP(post[c])) / odds(clampP(mC[r * C + c]));
+        const mixed = Math.pow(o, lambda) * Math.pow(odds(mR[r * C + c]), 1 - lambda);
+        mR[r * C + c] = fromOdds(mixed);
+      }
+    }
+    // column pass: prior = mR
+    for (let c = 0; c < C; c++) {
+      for (let r = 0; r < R; r++) prior[r] = fixed[r * C + c] === 1 ? 0.999 : fixed[r * C + c] === 2 ? 0.001 : clampP(mR[r * C + c]);
+      const post = linePosteriors(colClues[c], cf[c], ce[c], prior, R);
+      if (!post) return null;
+      for (let r = 0; r < R; r++) {
+        if (fixed[r * C + c] !== 0) continue;
+        const o = odds(clampP(post[r])) / odds(clampP(mR[r * C + c]));
+        const mixed = Math.pow(o, lambda) * Math.pow(odds(mC[r * C + c]), 1 - lambda);
+        mC[r * C + c] = fromOdds(mixed);
+      }
+    }
+  }
+  for (let i = 0; i < R * C; i++) {
+    if (fixed[i] === 1) belief[i] = 1;
+    else if (fixed[i] === 2) belief[i] = 0;
+    else belief[i] = fromOdds(odds(mR[i]) * odds(mC[i]));
+  }
+  return { belief, mR, mC };
+}
+
+// BP solver v2 (Luca lane, v3): BP-guided decimation with a commit log,
+// an exact probing check at every stall, and a repair loop that flips the
+// least-certain commit when the residual proves unsatisfiable.
+// Usage: node bp-solve2.mjs <id>
+
+function solveBP2(rowClues, colClues, opts = {}) {
+  const { R, C } = { R: rowClues.length, C: colClues.length };
+  const iters0 = opts.iters0 ?? 25, itersN = opts.itersN ?? 8, damping = opts.damping ?? 0.6;
+  const thresholds = opts.thresholds ?? [0.999, 0.995, 0.99];
+  const maxRepairs = opts.maxRepairs ?? 16;
+  const branchBudget = opts.branchNodes ?? 40;
+  const stats = { rounds: 0, commits: 0, bpRuns: 0, repairs: 0, branches: 0, exactChecks: 0, exactSolved: 0, totalMs: 0 };
+
+  function newSolver(probe) {
+    return new Solver(rowClues, colClues, {
+      workCap: opts.workCap ?? 500_000_000, nodeCap: 1_000_000_000,
+      probe, tt: false, probeBudget: 200, probesPerNode: 400,
+    });
+  }
+
+  // Exact probing check on a (copied) state. Returns {kind: solved|unsat|unknown, state?}
+  function exactCheck(solver, st, workCap) {
+    stats.exactChecks++;
+    const ex = newSolver(true);
+    ex.workCap = workCap; ex.nodeCap = 200_000;
+    const cp = ex.copyState ? st : st;
+    // build a fresh state in ex with the same fixed cells
+    const s2 = ex.newState();
+    for (let r = 0; r < R; r++) for (let c = 0; c < C; c++) {
+      const v = solver.cellAt(st, r, c);
+      if (v !== 0) ex.setCell(s2, r, c, v);
+    }
+    void cp;
+    try {
+      const p = ex.propagate(s2, null, null, null);
+      if (!p.ok) return { kind: 'unsat' };
+      if (s2.unk === 0) { stats.exactSolved++; return { kind: 'solved', grid: ex.stateToGrid(s2) }; }
+      const out = ex.search(s2, null, null);
+      if (out) { stats.exactSolved++; return { kind: 'solved', grid: ex.stateToGrid(out) }; }
+      return { kind: 'unsat' };
+    } catch (e) {
+      if (e && e.constructor && e.constructor.name === 'BudgetHit') return { kind: 'unknown' };
+      throw e;
+    }
+  }
+
+  // Decimate from a propagated state. commitLog: array of {i, v, p} appended.
+  // Returns {kind: solved, grid} | {kind: stall, state} | {kind: contra}
+  function decimate(solver, st, commitLog) {
+    let mR = null, mC = null, first = true;
+    for (;;) {
+      if (st.unk === 0) return { kind: 'solved', grid: solver.stateToGrid(st) };
+      const bp = runBP2(solver, st, rowClues, colClues, { iters: first ? iters0 : itersN, damping, mR: mR ?? undefined, mC: mC ?? undefined });
+      stats.bpRuns++;
+      if (!bp) return { kind: 'contra' };
+      mR = bp.mR; mC = bp.mC;
+      first = false;
+      const belief = bp.belief;
+      let committed = 0;
+      for (const th of thresholds) {
+        const batch = [];
+        for (let i = 0; i < R * C; i++) {
+          const r = (i / C) | 0, c = i % C;
+          if (solver.cellAt(st, r, c) !== 0) continue;
+          if (belief[i] >= th) batch.push([i, r, c, 1, belief[i]]);
+          else if (belief[i] <= 1 - th) batch.push([i, r, c, 2, 1 - belief[i]]);
+        }
+        if (batch.length) {
+          for (const [i, r, c, v, p] of batch) { solver.setCell(st, r, c, v); commitLog.push({ i, v, p }); committed++; }
+          break;
+        }
+      }
+      stats.commits += committed;
+      stats.rounds++;
+      if (!committed) return { kind: 'stall', state: st, belief };
+      const p = solver.propagate(st, null, null, null);
+      if (!p.ok) return { kind: 'contra' };
+      if (st.unk === 0) return { kind: 'solved', grid: solver.stateToGrid(st) };
+    }
+  }
+
+  // BP-DFS fallback for residuals the exact check cannot decide.
+  function dfsBranch(solver, st, budget) {
+    const res = decimate(solver, st, []);
+    if (res.kind === 'solved') return res.grid;
+    if (res.kind === 'contra') return null;
+    if (budget.n <= 0) return null;
+    // branch on most certain unknown cell of the stall state
+    const belief = res.belief;
+    let bestI = -1, bestCert = -1;
+    for (let i = 0; i < R * C; i++) {
+      const r = (i / C) | 0, c = i % C;
+      if (solver.cellAt(res.state, r, c) !== 0) continue;
+      const cert = Math.abs(belief[i] - 0.5);
+      if (cert > bestCert) { bestCert = cert; bestI = i; }
+    }
+    if (bestI === -1) return null;
+    budget.n--; stats.branches++;
+    const r = (bestI / C) | 0, c = bestI % C;
+    const first = belief[bestI] >= 0.5 ? 1 : 2;
+    for (const v of [first, 3 - first]) {
+      const child = solver.copyState(res.state);
+      solver.setCell(child, r, c, v);
+      const p = solver.propagate(child, null, null, null);
+      if (!p.ok) continue;
+      if (child.unk === 0) return solver.stateToGrid(child);
+      const out = dfsBranch(solver, child, budget);
+      if (out) return out;
+    }
+    return null;
+  }
+
+  const hardFix = new Map(); // cellIndex -> value, applied at root
+  for (let attempt = 0; attempt <= maxRepairs; attempt++) {
+    const solver = newSolver(false);
+    const st = solver.newState();
+    for (const [i, v] of hardFix) solver.setCell(st, (i / C) | 0, i % C, v);
+    const p0 = solver.propagate(st, null, null, null);
+    if (!p0.ok) {
+      // a hard fix itself contradicts: should not happen (fixes come from BP
+      // commits on a consistent board); treat as fatal for this attempt set
+      return { solved: false, fatal: 'hardfix-contradiction', stats };
+    }
+    if (st.unk === 0) return { solved: true, grid: solver.stateToGrid(st), stats };
+    const commitLog = [];
+    const res = decimate(solver, st, commitLog);
+    if (res.kind === 'solved') return { solved: true, grid: res.grid, stats };
+    if (res.kind === 'contra') {
+      // contradiction inside decimation: some commit in the log is wrong.
+      // fall through to repair using the log.
+      res.kind = 'stall'; res.state = st; res.belief = null;
+    }
+    if (res.kind === 'stall') {
+      const chk = exactCheck(solver, res.state, 6_000_000);
+      if (chk.kind === 'solved') return { solved: true, grid: chk.grid, stats };
+      if (chk.kind === 'unknown') {
+        const budget = { n: branchBudget };
+        const grid = dfsBranch(solver, res.state, budget);
+        if (grid) return { solved: true, grid, stats };
+        // branching exhausted without proof: treat as unsat for repair
+      }
+      // UNSAT (proven or presumed): flip the least-certain commit not yet flipped
+      let cand = null;
+      for (const cm of commitLog) {
+        if (hardFix.has(cm.i)) continue;
+        if (!cand || cm.p < cand.p) cand = cm;
+      }
+      if (!cand) return { solved: false, reason: 'unsat-no-repair-candidate', stats };
+      hardFix.set(cand.i, 3 - cand.v);
+      stats.repairs++;
+    }
+  }
+  return { solved: false, reason: 'repairs-exhausted', stats };
+}
+
+
+// Portfolio driver (Luca lane, v3): per-instance deterministic strategy.
+//   cells <= 2500: v2 probing engine first (proven on the medium tier),
+//                  BP2 as fallback.
+//   cells  > 2500: BP2 (damping 0.6), then BP2 retries at damping 0.5 / 0.7,
+//                  then the v2 engine with a capped budget.
+// Returns { grid, solved } — grid is always a full 1/2 grid (partial state
+// with the fewest unknowns seen, unknowns as 2, when unsolved).
+
+function solveInstance(rowClues, colClues) {
+  const R = rowClues.length, C = colClues.length, cells = R * C;
+  const attempts = [];
+  if (cells <= 2500) {
+    attempts.push(() => {
+      const r = solvePuzzle(rowClues, colClues, { workCap: 400_000 });
+      return r.solved ? r.grid : null;
+    });
+    attempts.push(() => {
+      const r = solveBP2(rowClues, colClues, {});
+      return r.solved ? r.grid : null;
+    });
+  } else {
+    for (const damping of [0.6, 0.5, 0.7]) {
+      attempts.push(() => {
+        const r = solveBP2(rowClues, colClues, { damping });
+        return r.solved ? r.grid : null;
+      });
+    }
+    attempts.push(() => {
+      const r = solvePuzzle(rowClues, colClues, { workCap: 130_000 });
+      return r.solved ? r.grid : null;
+    });
+  }
+  for (const fn of attempts) {
+    const g = fn();
+    if (g && verifyGrid(g, R, C, rowClues, colClues)) return { grid: g, solved: true };
+  }
+  // fallback partial: plain propagation state (valid format, unknowns -> 2)
+  const s = new Solver(rowClues, colClues, { probe: false, tt: false, workCap: 10_000_000, nodeCap: 1 });
+  const st = s.newState();
+  try { s.propagate(st, null, null, null); } catch { /* budget: keep state */ }
+  const grid = s.stateToGrid(st);
+  for (let i = 0; i < grid.length; i++) if (grid[i] === 0) grid[i] = 2;
+  return { grid, solved: false };
+}
+
+
+// ---- entry adapter (kit I/O) ----
 // Reads /input/<id>/puzzle.txt (MAKEFUN_INPUT_DIR override), writes
-// /output/<id>/solution.txt (MAKEFUN_OUTPUT_DIR override).
-// Deterministic: instances solved in size-ascending order; budgets are in
-// uncached line solves (work, never clock); an instance that exhausts its
-// budget still writes a valid-format grid (partial state, unknowns as '.').
+// /output/<id>/solution.txt (MAKEFUN_OUTPUT_DIR override). Deterministic:
+// instances solved in size-ascending order; every budget is a work count,
+// never the clock; an unsolved instance still writes a valid-format grid.
 import { mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 
@@ -686,18 +1046,12 @@ function parsePuzzle(text) {
   const clue = (l) => (l.trim() === '0' ? [] : l.trim().split(' ').map(Number));
   return { W, H, rows: lines.slice(1, 1 + H).map(clue), cols: lines.slice(1 + H, 1 + H + W).map(clue) };
 }
-function workCapFor(W, H) {
-  const cells = W * H;
-  if (cells <= 1000) return 60000;
-  if (cells <= 2500) return 120000;
-  return 130000;
-}
 const ids = readdirSync(IN_DIR).sort();
 const puzzles = ids.map((id) => ({ id, ...parsePuzzle(readFileSync(join(IN_DIR, id, 'puzzle.txt'), 'utf8')) }));
 puzzles.sort((a, b) => (a.W * a.H) - (b.W * b.H));
 for (const p of puzzles) {
-  const r = solvePuzzle(p.rows, p.cols, { workCap: workCapFor(p.W, p.H) });
-  const grid = r.grid; // solved grid, or partial state on budget exhaustion
+  const r = solveInstance(p.rows, p.cols);
+  const grid = r.grid;
   const lines = [];
   for (let y = 0; y < p.H; y++) {
     let s = '';
